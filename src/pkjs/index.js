@@ -24,6 +24,9 @@ var config = {
   vibrateOnDisconnect: false, // Vibrate on connect/disconnect
   lightBgColor: 'white', // Background color for light theme (named enum color)
   darkBgColor: 'black', // Background color for dark theme (named enum color)
+  leadingZero: false, // 12h time: show 07:30 instead of 7:30
+  showQuietTime: true, // Show a small moon while Quiet Time is on
+  nextAlarm: '1', // Next alarm: 0 = off, 1 = next to the date, 2 = bottom
   customUrl: '', // URL to fetch custom data from
   customRegexLine1: '', // regex to extract the big line; empty = whole page is line 1
   customRegexLine2: '' // regex to extract the small line; empty = no second line
@@ -47,6 +50,38 @@ function isValidBgColor(name) {
   return BG_COLOR_ENUM[name] !== undefined;
 }
 
+// Color watches use a color picker instead of the named colors. A picked color
+// is stored as '#rrggbb', next to the names in the same setting.
+var BG_COLOR_HEX = {
+  white: 0xFFFFFF,
+  black: 0x000000,
+  red: 0xFF0000,
+  green: 0x00FF00,
+  blue: 0x0000FF,
+  yellow: 0xFFFF00,
+  gray: 0xAAAAAA
+};
+
+function isPickedBgColor(value) {
+  return /^#[0-9a-f]{6}$/.test(value || '');
+}
+
+function pickedBgColor(rgb) {
+  return '#' + ('000000' + Number(rgb).toString(16)).slice(-6);
+}
+
+function bgColorToRgb(value) {
+  return isPickedBgColor(value) ? parseInt(value.substring(1), 16) : BG_COLOR_HEX[value];
+}
+
+// The watch takes either a BgColor enum value or, for a picked color, the
+// color itself as a GColor8 byte (0b11rrggbb, so always above the enum).
+function bgColorToWatch(value) {
+  if (!isPickedBgColor(value)) return BG_COLOR_ENUM[value];
+  var rgb = bgColorToRgb(value);
+  return 0xC0 | ((rgb >> 22) & 3) << 4 | ((rgb >> 14) & 3) << 2 | ((rgb >> 6) & 3);
+}
+
 // Load saved configuration
 if (localStorage.getItem('WEATHER_LOCATION_CONFIG')) {
   config.location = localStorage.getItem('WEATHER_LOCATION_CONFIG');
@@ -55,7 +90,7 @@ if (localStorage.getItem('COLOR_THEME')) {
   config.colorTheme = localStorage.getItem('COLOR_THEME');
 }
 if (localStorage.getItem('STEP_GOAL')) {
-  config.stepGoal = parseInt(localStorage.getItem('STEP_GOAL'));
+  config.stepGoal = parseInt(localStorage.getItem('STEP_GOAL')) || config.stepGoal;
 }
 if (localStorage.getItem('TEMPERATURE_UNIT')) {
   config.temperatureUnit = localStorage.getItem('TEMPERATURE_UNIT');
@@ -99,11 +134,20 @@ if (localStorage.getItem('DARK_SHOW_BORDER') !== null) {
 if (localStorage.getItem('VIBRATE_ON_DISCONNECT') !== null) {
   config.vibrateOnDisconnect = (localStorage.getItem('VIBRATE_ON_DISCONNECT') === 'true');
 }
-if (isValidBgColor(localStorage.getItem('LIGHT_BG_COLOR_ENUM'))) {
-  config.lightBgColor = localStorage.getItem('LIGHT_BG_COLOR_ENUM');
+['LIGHT', 'DARK'].forEach(function(theme) {
+  var saved = localStorage.getItem(theme + '_BG_COLOR_ENUM');
+  if (isValidBgColor(saved) || isPickedBgColor(saved)) {
+    config[theme.toLowerCase() + 'BgColor'] = saved;
+  }
+});
+if (localStorage.getItem('LEADING_ZERO') !== null) {
+  config.leadingZero = (localStorage.getItem('LEADING_ZERO') === 'true');
 }
-if (isValidBgColor(localStorage.getItem('DARK_BG_COLOR_ENUM'))) {
-  config.darkBgColor = localStorage.getItem('DARK_BG_COLOR_ENUM');
+if (localStorage.getItem('SHOW_QUIET_TIME') !== null) {
+  config.showQuietTime = (localStorage.getItem('SHOW_QUIET_TIME') === 'true');
+}
+if (localStorage.getItem('NEXT_ALARM') !== null) {
+  config.nextAlarm = localStorage.getItem('NEXT_ALARM');
 }
 if (localStorage.getItem('CUSTOM_URL') !== null) {
   config.customUrl = localStorage.getItem('CUSTOM_URL');
@@ -121,6 +165,8 @@ var weatherData = {
   location: 'Loading...',
   condition: -1,  // Weather code for condition
   is_day: true,   // Default to true (day)
+  sunriseMinute: null,   // Sunrise in minutes after midnight, null = unknown
+  daylightMinutes: null, // Minutes from sunrise to sunset
   hourlyTemps: '',   // Comma-separated 12h hourly temperatures
   hourlyPrecip: '',  // Comma-separated 12h hourly precipitation probabilities
   forecast: [
@@ -163,6 +209,7 @@ function getCoordinatesForCityAndFetchWeather(cityName) {
             weatherData.location = config.location + ' Not Found';
             weatherData.temperature = 'N/A';
             weatherData.condition = -1;
+            sendDataToPebble();
           }
         } catch (e) {
           console.log('Geocoding JSON parse error: ' + e.message);
@@ -302,26 +349,23 @@ function getReverseGeocodingAndFetchWeather(latitude, longitude) {
   xhr.send();
 }
 
+// Open-Meteo returns sunrise/sunset in the local time of the location, without
+// an offset. Convert to a real point in time, so that it is also correct for a
+// fixed city in another time zone.
+function parseLocationTime(str, utcOffsetSeconds) {
+  return new Date(Date.parse(str + ':00Z') - utcOffsetSeconds * 1000);
+}
+
 // Function to get weather data from Open-Meteo API
 function getWeatherData(latitude, longitude) {
-  // Request sunrise and sunset for today, along with current weather and hourly forecast
-  var now = new Date();
-  var yyyy = now.getUTCFullYear();
-  var mm = String(now.getUTCMonth() + 1).padStart(2, '0');
-  var dd = String(now.getUTCDate()).padStart(2, '0');
-  var today = yyyy + '-' + mm + '-' + dd;
-  // Get day after tomorrow for daily forecast (now, +1d, +2d)
-  var dayAfterTomorrow = new Date(now);
-  dayAfterTomorrow.setDate(dayAfterTomorrow.getDate() + 2);
-  var yyyy2 = dayAfterTomorrow.getUTCFullYear();
-  var mm2 = String(dayAfterTomorrow.getUTCMonth() + 1).padStart(2, '0');
-  var dd2 = String(dayAfterTomorrow.getUTCDate()).padStart(2, '0');
-  var endDate = yyyy2 + '-' + mm2 + '-' + dd2;
+  // Request sunrise and sunset for today, along with current weather and hourly
+  // forecast for 3 days (today, +1d, +2d). Let the API decide what "today" is:
+  // the UTC date is already tomorrow during the evening in the Americas.
   var url = 'https://api.open-meteo.com/v1/forecast?latitude=' +
             latitude + '&longitude=' + longitude +
             '&current_weather=true&temperature_unit=' + config.temperatureUnit + '&windspeed_unit=kmh' +
             '&hourly=temperature_2m,weather_code,precipitation_probability' +
-            '&daily=sunrise,sunset,weather_code,temperature_2m_max&timezone=auto&start_date=' + today + '&end_date=' + endDate;
+            '&daily=sunrise,sunset,weather_code,temperature_2m_max&timezone=auto&forecast_days=3';
 
   console.log('Fetching weather from: ' + url);
 
@@ -345,10 +389,18 @@ function getWeatherData(latitude, longitude) {
             try {
               var sunrise = null, sunset = null;
               if (response.daily && response.daily.sunrise && response.daily.sunset) {
-                sunrise = new Date(response.daily.sunrise[0]);
-                sunset = new Date(response.daily.sunset[0]);
+                var utcOffset = response.utc_offset_seconds || 0;
+                sunrise = parseLocationTime(response.daily.sunrise[0], utcOffset);
+                sunset = parseLocationTime(response.daily.sunset[0], utcOffset);
                 var nowLocal = new Date();
                 isDay = (nowLocal >= sunrise && nowLocal < sunset);
+                // The watch switches day/night by itself at these times. During
+                // polar night sunrise == sunset, during polar day it's 24h.
+                var daylight = Math.round((sunset - sunrise) / 60000);
+                if (daylight >= 0 && daylight <= 1440) {
+                  weatherData.sunriseMinute = sunrise.getHours() * 60 + sunrise.getMinutes();
+                  weatherData.daylightMinutes = daylight;
+                }
               }
             } catch (e) {
               isDay = true; // Fallback to true if error
@@ -360,8 +412,6 @@ function getWeatherData(latitude, longitude) {
             // Extract forecast: now (current), tomorrow (daily), day after (daily)
             try {
               if (response.hourly && response.hourly.time && response.hourly.temperature_2m && response.hourly.weather_code) {
-                var nowLocal = new Date();
-
                 // Slot 0: Current weather (now)
                 weatherData.forecast[0].temp = Math.round(response.current_weather.temperature);
                 weatherData.forecast[0].condition = response.current_weather.weathercode || 0;
@@ -381,25 +431,13 @@ function getWeatherData(latitude, longitude) {
                             ' +1d=' + weatherData.forecast[1].temp + '/' + weatherData.forecast[1].condition +
                             ' +2d=' + weatherData.forecast[2].temp + '/' + weatherData.forecast[2].condition);
 
-                // Extract 24 hours of today's data for the bottom bar graph (hours 0-23)
+                // Extract 24 hours of today's data for the bottom bar graph (hours
+                // 0-23). The hourly data starts at today's midnight.
                 var hourlyTemps = [];
                 var hourlyPrecip = [];
-                // Today's midnight
-                var todayMidnight = new Date(nowLocal.getFullYear(), nowLocal.getMonth(), nowLocal.getDate(), 0, 0, 0);
                 for (var h = 0; h < 24; h++) {
-                  var hTarget = new Date(todayMidnight.getTime() + h * 3600 * 1000);
-                  var hBestIdx = 0;
-                  var hBestDiff = Infinity;
-                  for (var hi2 = 0; hi2 < response.hourly.time.length; hi2++) {
-                    var ht = new Date(response.hourly.time[hi2]);
-                    var hd = Math.abs(ht.getTime() - hTarget.getTime());
-                    if (hd < hBestDiff) {
-                      hBestDiff = hd;
-                      hBestIdx = hi2;
-                    }
-                  }
-                  hourlyTemps.push(Math.round(response.hourly.temperature_2m[hBestIdx]));
-                  var precip = (response.hourly.precipitation_probability && response.hourly.precipitation_probability[hBestIdx]) || 0;
+                  hourlyTemps.push(Math.round(response.hourly.temperature_2m[h]));
+                  var precip = (response.hourly.precipitation_probability && response.hourly.precipitation_probability[h]) || 0;
                   hourlyPrecip.push(Math.round(precip));
                 }
                 weatherData.hourlyTemps = hourlyTemps.join(',');
@@ -412,6 +450,7 @@ function getWeatherData(latitude, longitude) {
             }
 
             console.log('Temperature: ' + weatherData.temperature + ', Weather code: ' + weatherData.condition + ', is_day: ' + isDay);
+            localStorage.setItem('WEATHER_LAST_UPDATE', Date.now());
             sendDataToPebble();
           } else {
             console.log('Invalid weather response format - no current_weather');
@@ -583,11 +622,10 @@ function enqueueMessage(label, message, onGiveUp) {
   }
 }
 
-// Function to send data to Pebble in smaller chunks
-function sendDataToPebble() {
-  console.log('Queueing data for pebble.');
+// Sends the settings (all small integers)
+function sendConfigToPebble() {
+  console.log('Queueing config for pebble.');
 
-  // Message 1: Config settings (all small integers)
   enqueueMessage('config', {
     'COLOR_THEME': colorThemeStrToInt(config.colorTheme),
     'STEP_GOAL': config.stepGoal,
@@ -605,15 +643,22 @@ function sendDataToPebble() {
     'LIGHT_SHOW_BACKGROUND': config.lightShowBackground ? 1 : 0,
     'DARK_SHOW_BORDER': config.darkShowBorder ? 1 : 0,
     'VIBRATE_ON_DISCONNECT': config.vibrateOnDisconnect ? 1 : 0,
-    'LIGHT_BG_COLOR_ENUM': BG_COLOR_ENUM[config.lightBgColor],
-    'DARK_BG_COLOR_ENUM': BG_COLOR_ENUM[config.darkBgColor]
+    'LIGHT_BG_COLOR_ENUM': bgColorToWatch(config.lightBgColor),
+    'DARK_BG_COLOR_ENUM': bgColorToWatch(config.darkBgColor),
+    'LEADING_ZERO': config.leadingZero ? 1 : 0,
+    'SHOW_QUIET_TIME': config.showQuietTime ? 1 : 0,
+    'NEXT_ALARM': Number(config.nextAlarm)
   });
+}
 
-  // Message 2: Weather data + forecast
-  // Skip when we only have placeholder data (e.g. right after app start), so a
-  // pending push never overwrites the live weather already on the watch.
+// Sends settings and weather in smaller chunks. Only call this with weather
+// that was just fetched: the watch takes whatever arrives as live weather, so
+// an old value (or the 'Error' of a failed request) would replace a good one.
+function sendDataToPebble() {
+  sendConfigToPebble();
+
   if (weatherData.location !== 'Loading...') {
-    enqueueMessage('weather', {
+    var weather = {
       'WEATHER_TEMPERATURE': weatherData.temperature,
       'WEATHER_LOCATION': weatherData.location,
       'WEATHER_CONDITION': weatherData.condition,
@@ -624,7 +669,13 @@ function sendDataToPebble() {
       'FORECAST_CONDITION_1': weatherData.forecast[0].condition,
       'FORECAST_CONDITION_2': weatherData.forecast[1].condition,
       'FORECAST_CONDITION_3': weatherData.forecast[2].condition
-    });
+    };
+    if (weatherData.sunriseMinute !== null) {
+      weather['SUNRISE_MINUTE'] = weatherData.sunriseMinute;
+      weather['DAYLIGHT_MINUTES'] = weatherData.daylightMinutes;
+    }
+    // Not delivered: fetch again as soon as the watch is back
+    enqueueMessage('weather', weather, function() { localStorage.removeItem('WEATHER_LAST_UPDATE'); });
     enqueueMessage('hourly', {
       'HOURLY_TEMPS': weatherData.hourlyTemps,
       'HOURLY_PRECIP': weatherData.hourlyPrecip
@@ -672,8 +723,8 @@ Pebble.addEventListener('webviewclosed', function(e) {
   console.log('Configuration received: ' + JSON.stringify(dict));
   var layoutChanged = false;
 
-  // Update all config values first before any sendDataToPebble() calls,
-  // since AppMessage can only handle one in-flight message at a time.
+  // Update all config values first before sending anything, since AppMessage
+  // can only handle one in-flight message at a time.
   if (dict.DISCONNECT_POSITION) {
     config.disconnectPosition = parseInt(dict.DISCONNECT_POSITION.value);
     localStorage.setItem('DISCONNECT_POSITION', config.disconnectPosition);
@@ -684,7 +735,6 @@ Pebble.addEventListener('webviewclosed', function(e) {
     config.location = dict.WEATHER_LOCATION_CONFIG.value || ''; // Empty string for GPS
     localStorage.setItem('WEATHER_LOCATION_CONFIG', config.location);
     console.log('Location saved to: "' + config.location + '" (empty = GPS)');
-    fetchWeatherForLocation();
   }
   
   if (dict.COLOR_THEME) {
@@ -695,7 +745,7 @@ Pebble.addEventListener('webviewclosed', function(e) {
   }
   
   if (dict.STEP_GOAL) {
-    config.stepGoal = parseInt(dict.STEP_GOAL.value);
+    config.stepGoal = parseInt(dict.STEP_GOAL.value) || 10000; // field left empty
     localStorage.setItem('STEP_GOAL', config.stepGoal);
     console.log('Step goal saved to: ' + config.stepGoal);
     layoutChanged = true;
@@ -705,7 +755,6 @@ Pebble.addEventListener('webviewclosed', function(e) {
     config.temperatureUnit = dict.TEMPERATURE_UNIT.value;
     localStorage.setItem('TEMPERATURE_UNIT', config.temperatureUnit);
     console.log('Temperature unit saved to: ' + config.temperatureUnit);
-    fetchWeatherForLocation(); // Fetch weather again with new unit
   }
 
   if (dict.ENABLE_ANIMATIONS) {
@@ -747,6 +796,42 @@ Pebble.addEventListener('webviewclosed', function(e) {
     config.darkBgColor = dict.DARK_BG_COLOR_ENUM.value;
     localStorage.setItem('DARK_BG_COLOR_ENUM', config.darkBgColor);
     console.log('Dark background color saved to: ' + config.darkBgColor);
+    layoutChanged = true;
+  }
+
+  // Color watches show a color picker instead of the named colors
+  if (dict.LIGHT_BG_COLOR_RGB !== undefined) {
+    config.lightBgColor = pickedBgColor(dict.LIGHT_BG_COLOR_RGB.value);
+    localStorage.setItem('LIGHT_BG_COLOR_ENUM', config.lightBgColor);
+    console.log('Light background color saved to: ' + config.lightBgColor);
+    layoutChanged = true;
+  }
+
+  if (dict.DARK_BG_COLOR_RGB !== undefined) {
+    config.darkBgColor = pickedBgColor(dict.DARK_BG_COLOR_RGB.value);
+    localStorage.setItem('DARK_BG_COLOR_ENUM', config.darkBgColor);
+    console.log('Dark background color saved to: ' + config.darkBgColor);
+    layoutChanged = true;
+  }
+
+  if (dict.LEADING_ZERO !== undefined) {
+    config.leadingZero = dict.LEADING_ZERO.value;
+    localStorage.setItem('LEADING_ZERO', config.leadingZero);
+    console.log('Leading zero saved to: ' + config.leadingZero);
+    layoutChanged = true;
+  }
+
+  if (dict.SHOW_QUIET_TIME !== undefined) {
+    config.showQuietTime = dict.SHOW_QUIET_TIME.value;
+    localStorage.setItem('SHOW_QUIET_TIME', config.showQuietTime);
+    console.log('Show quiet time saved to: ' + config.showQuietTime);
+    layoutChanged = true;
+  }
+
+  if (dict.NEXT_ALARM !== undefined) {
+    config.nextAlarm = dict.NEXT_ALARM.value;
+    localStorage.setItem('NEXT_ALARM', config.nextAlarm);
+    console.log('Next alarm saved to: ' + config.nextAlarm);
     layoutChanged = true;
   }
 
@@ -822,14 +907,14 @@ Pebble.addEventListener('webviewclosed', function(e) {
   });
   if (layoutChanged) {
     console.log('Layout saved: ' + config.layoutUpperLeft + ',' + config.layoutUpperRight + ',' + config.layoutLowerLeft + ',' + config.layoutLowerRight);
-    sendDataToPebble();
+    sendConfigToPebble();
     startPlugins();
   }
-
+  fetchWeatherForLocation(); // once, with the new location and unit
 });
 
 // Subscribe the corners that show plugin values. Plugins push their own
-// updates, so they don't need the 30 minute timer.
+// updates, so they don't need the periodic update.
 function startPlugins() {
   plugins.start([
     config.layoutUpperLeft,
@@ -839,20 +924,33 @@ function startPlugins() {
   ], enqueueMessage);
 }
 
-// Update weather/custom data every 30 minutes
-setInterval(function() {
-  console.log('Periodic update (30min timer)');
-  fetchWeatherForLocation();
-  if (isCustomDataNeeded()) fetchCustomUrl();
-}, 30 * 60 * 1000);
+// Update weather/custom data every 30 minutes, counted from the last weather
+// that was received. The phone app restarts this script whenever the watch
+// reconnects: a timer that starts over each time would let the weather get far
+// older than that, or never update it at all on a shaky connection.
+var UPDATE_INTERVAL_MS = 30 * 60 * 1000;
+
+function periodicUpdate() {
+  var lastUpdate = Number(localStorage.getItem('WEATHER_LAST_UPDATE')) || 0;
+  var wait = lastUpdate + UPDATE_INTERVAL_MS - Date.now();
+  if (wait <= 0 || wait > UPDATE_INTERVAL_MS) { // due, or the clock was changed
+    console.log('Periodic update');
+    fetchWeatherForLocation();
+    if (isCustomDataNeeded()) fetchCustomUrl();
+    wait = UPDATE_INTERVAL_MS;
+  }
+  setTimeout(periodicUpdate, wait);
+}
 
 
 // Handle Pebble ready event
 Pebble.addEventListener('ready', function() {
   console.log('PebbleKit JS ready!');
   // Push layout/config to watch immediately so panels are correct before data arrives
-  sendDataToPebble();
+  sendConfigToPebble();
   startPlugins();
+  // A bit later, as a watchface that just started asks for the weather itself
+  setTimeout(periodicUpdate, 10 * 1000);
 });
 
 
@@ -862,5 +960,11 @@ Pebble.addEventListener('showConfiguration', function() {
   // Offer the installed plugins' values as corner choices (no-op on phone
   // apps without plugin support).
   clay.config = plugins.extendClayConfig(clayConfig);
+  // Start the color pickers at the colors in use (also those chosen by name in
+  // an older version)
+  clay.setSettings({
+    'LIGHT_BG_COLOR_RGB': bgColorToRgb(config.lightBgColor),
+    'DARK_BG_COLOR_RGB': bgColorToRgb(config.darkBgColor)
+  });
   Pebble.openURL(clay.generateUrl());
 });
